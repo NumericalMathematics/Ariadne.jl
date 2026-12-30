@@ -54,13 +54,13 @@ end
 # `evaluate!(ws)`, but `Inf` if an exception of one of the `types` is thrown, e.g., a
 # `DomainError` from `sqrt` or `log` of a negative quantity in a trial state. The exception
 # is logged with `@info` if `verbose > 0`, and with `@debug` otherwise.
-function evaluate_or_inf!(ws, types::Tuple; verbose = 0)
+function evaluate_or_inf!(ws, types::Tuple; verbose = 0, context = "Line search")
     isempty(types) && return evaluate!(ws)
     try
         return evaluate!(ws)
     catch err
         matches_exception(err, types) || rethrow()
-        msg = "Line search: the residual of the trial state threw an exception, treating it as an infinite residual"
+        msg = "$context: the residual of the trial state threw an exception, treating it as an infinite residual"
         if verbose > 0
             @info msg exception = (err, catch_backtrace())
         else
