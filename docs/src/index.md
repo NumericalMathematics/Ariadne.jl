@@ -19,6 +19,14 @@ BacktrackingLineSearch
 Ariadne.LineSearches.parabolic_step
 ```
 
+### Trust Regions
+
+```@docs
+Ariadne.AbstractTrustRegion
+SteihaugTrustRegion
+DoglegTrustRegion
+```
+
 ### Statistics
 
 ```@docs

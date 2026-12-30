@@ -381,6 +381,8 @@ Statistics of a [`newton_krylov!`](@ref) solve.
   reach its tolerance
 - `linesearch_failures`: number of Newton iterations in which the line search did not
   find a step with sufficient decrease (and took its last trial step)
+- `rejected_steps`: number of Newton iterations in which the trust region rejected the
+  trial step (and `u` did not change)
 """
 struct Stats{T <: Real}
     outer_iterations::Int
@@ -388,8 +390,9 @@ struct Stats{T <: Real}
     norm_res::T
     krylov_failures::Int
     linesearch_failures::Int
+    rejected_steps::Int
 end
-Stats(outer_iterations, inner_iterations, norm_res) = Stats(outer_iterations, inner_iterations, norm_res, 0, 0)
+Stats(outer_iterations, inner_iterations, norm_res) = Stats(outer_iterations, inner_iterations, norm_res, 0, 0, 0)
 
 function update(stats::Stats, inner_iterations, norm_res, krylov_solved::Bool, linesearch_failed::Bool)
     return Stats(
@@ -397,7 +400,8 @@ function update(stats::Stats, inner_iterations, norm_res, krylov_solved::Bool, l
         stats.inner_iterations + inner_iterations,
         norm_res,
         stats.krylov_failures + !krylov_solved,
-        stats.linesearch_failures + linesearch_failed
+        stats.linesearch_failures + linesearch_failed,
+        stats.rejected_steps
     )
 end
 
@@ -406,6 +410,34 @@ end
 const KRYLOV_WORKSPACE_KEYS = (:memory, :window)
 krylov_solve_kwargs(kwargs::NamedTuple) = Base.structdiff(kwargs, NamedTuple{KRYLOV_WORKSPACE_KEYS})
 krylov_workspace_kwargs(kwargs::NamedTuple) = Base.structdiff(kwargs, krylov_solve_kwargs(kwargs))
+
+# The preconditioners `M(ws.J)` and `N(ws.J)` as keyword arguments of the Krylov solver
+function newton_preconditioner_kwargs(ws, M, N)
+    kwargs = (;)
+    if N !== nothing
+        kwargs = (; N = N(ws.J), kwargs...)
+    end
+    if M !== nothing
+        kwargs = (; M = M(ws.J), kwargs...)
+    end
+    return kwargs
+end
+
+# The termination criterion of the inner Krylov solver is
+#   ‖F′(u) d + F(u)‖ <= η ‖F(u)‖
+# i.e., we use an inexact Newton method. Since the initial
+# guess of the Krylov solver is zero, we set an absolute
+# tolerance of `atol = 0` and a relative tolerance of
+# `rtol = η`.
+# Since the user-provided `kwargs` are appended at the end,
+# the user can override these settings.
+# The forcing terms are `Float64`, but Krylov.jl requires
+# tolerances of the real type of the state.
+function newton_forcing_kwargs(ws, forcing, η, kwargs)
+    forcing === nothing && return kwargs
+    rtol = convert(real(eltype(ws.u)), η)
+    return (; atol = zero(rtol), rtol, kwargs...)
+end
 
 """
     NewtonKrylovWorkspace
@@ -490,6 +522,8 @@ include("linesearches.jl")
 import .LineSearches: AbstractLineSearch, NoLineSearch, BacktrackingLineSearch
 export NoLineSearch, BacktrackingLineSearch
 
+export SteihaugTrustRegion, DoglegTrustRegion
+
 
 const KWARGS_DOCS = """
 ## Keyword Arguments
@@ -502,10 +536,14 @@ const KWARGS_DOCS = """
              If `nothing`, Ariadne does not set `atol` or `rtol`, so the Krylov solver uses
              its own default tolerances, or those given in `krylov_kwargs`.
   - `linesearch!`: Line search strategy, an instance of a subtype of `AbstractLineSearch`.
+  - `trustregion`: Trust-region strategy, an instance of a subtype of
+    [`AbstractTrustRegion`](@ref Ariadne.AbstractTrustRegion) such as [`DoglegTrustRegion()`](@ref)
+    or [`SteihaugTrustRegion(objective)`](@ref SteihaugTrustRegion), or `nothing` (default).
+    It replaces the line search, so `linesearch!` must be `NoLineSearch()`.
   - `verbose::Int`: Verbosity level. If `verbose > 0`, progress is logged with `@info`.
   - `M::Union{Nothing, Function}`: If provided, `M(ws.J)` is passed as a keyword argument to the Krylov solver.
   - `N::Union{Nothing, Function}`: If provided, `N(ws.J)` is passed as a keyword argument to the Krylov solver.\
-  - `krylov_kwargs`: Keyword arguments passed to the Krylov solver, e.g.,
+- `krylov_kwargs`: Keyword arguments passed to the Krylov solver, e.g.,
     `(; restart = true, itmax = 100)`. The keys that configure the Krylov workspace
     (`memory` and `window`, e.g., `memory = 50` for the restart length of GMRES(k))
     only take effect when a [`NewtonKrylovWorkspace`](@ref) is created, i.e., in the
@@ -525,9 +563,12 @@ const KWARGS_DOCS = """
 - `:max_iterations`: `max_niter` Newton iterations were taken without convergence
 - `:krylov_failed`: the Krylov solver failed and `on_krylov_failure == :stop`
 - `:nonfinite`: the residual norm became `NaN` or `Inf`
+- `:trustregion_failed`: the trust-region radius became too small to make progress
 
 and `stats` are the [`Ariadne.Stats`](@ref).
 """
+
+include("trustregions.jl")
 
 """
     newton_krylov(F, u₀::AbstractArray, p = nothing, M::Int = length(u₀); kwargs...)
@@ -629,6 +670,7 @@ function newton_krylov!(
         max_niter = 50,
         forcing::Union{Forcing, Nothing} = EisenstatWalker(),
         linesearch!::AbstractLineSearch = NoLineSearch(),
+        trustregion::Union{AbstractTrustRegion, Nothing} = nothing,
         verbose = 0,
         M = nothing,
         N = nothing,
@@ -638,6 +680,16 @@ function newton_krylov!(
     )
     if !(on_krylov_failure in (:continue, :stop))
         throw(ArgumentError("on_krylov_failure must be :continue or :stop, got :$on_krylov_failure"))
+    end
+    if trustregion !== nothing
+        if !(linesearch! isa NoLineSearch)
+            throw(ArgumentError("a trust region replaces the line search: `linesearch!` must be `NoLineSearch()` if `trustregion` is given"))
+        end
+        return newton_krylov_trustregion!(
+            ws, trustregion;
+            tol_rel, tol_abs, max_niter, forcing, verbose, M, N, krylov_kwargs,
+            on_krylov_failure, callback,
+        )
     end
     t₀ = time_ns()
     norm_res = evaluate!(ws)
@@ -656,28 +708,9 @@ function newton_krylov!(
     stats = Stats(0, 0, norm_res)
     status = isfinite(norm_res) ? :max_iterations : :nonfinite
     while isfinite(norm_res) && norm_res > tol && stats.outer_iterations < max_niter
-        # Handle kwargs for Preconditioners
-        kwargs = krylov_solve_kwargs(krylov_kwargs)
-        if N !== nothing
-            kwargs = (; N = N(ws.J), kwargs...)
-        end
-        if M !== nothing
-            kwargs = (; M = M(ws.J), kwargs...)
-        end
-        if forcing !== nothing
-            # The termination criterion of the inner Krylov solver is
-            #   ‖F′(u) d + F(u)‖ <= η ‖F(u)‖
-            # i.e., we use an inexact Newton method. Since the initial
-            # guess of the Krylov solver is zero, we set an absolute
-            # tolerance of `atol = 0` and a relative tolerance of
-            # `rtol = η`.
-            # Since the user-provided `kwargs` are appended at the end,
-            # the user can override these settings.
-            # The forcing terms are `Float64`, but Krylov.jl requires
-            # tolerances of the real type of the state.
-            rtol = convert(real(eltype(ws.u)), η)
-            kwargs = (; atol = zero(rtol), rtol, kwargs...)
-        end
+        # Handle kwargs for Preconditioners and the forcing term
+        kwargs = (; newton_preconditioner_kwargs(ws, M, N)..., krylov_solve_kwargs(krylov_kwargs)...)
+        kwargs = newton_forcing_kwargs(ws, forcing, η, kwargs)
 
         # Solve: J d = -res = -F(u)
         # The Newton method is formulated as J d = -F(u).
@@ -694,7 +727,8 @@ function newton_krylov!(
             evaluate!(ws)
             stats = Stats(
                 stats.outer_iterations, stats.inner_iterations + krylov_stats.niter,
-                norm_res, stats.krylov_failures + 1, stats.linesearch_failures
+                norm_res, stats.krylov_failures + 1, stats.linesearch_failures,
+                stats.rejected_steps
             )
             status = :krylov_failed
             verbose > 0 && @info "Krylov solver failed" krylov_stats.status
